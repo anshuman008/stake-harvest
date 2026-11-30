@@ -11,7 +11,10 @@ use solana_commitment_config::CommitmentConfig;
 use solana_rpc_client::rpc_client::RpcClient;
 use solana_rpc_client_api::config::RpcSimulateTransactionConfig;
 use solana_sdk::{
-    instruction::Instruction, message::Message, pubkey::Pubkey, signer::Signer,
+    instruction::Instruction,
+    message::Message,
+    pubkey::Pubkey,
+    signer::{Signer, null_signer::NullSigner},
     transaction::Transaction,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,6 +73,9 @@ enum Cmd {
         /// Priority fee in micro-lamports per compute unit
         #[clap(long, default_value_t = 0)]
         priority_fee: u64,
+        /// Dry-run as this withdraw authority without its key (simulation only)
+        #[clap(long, conflicts_with = "send")]
+        simulate_as: Option<String>,
     },
     /// Merge activated harvest accounts back into the original stake account.
     /// Simulates only, unless --send.
@@ -80,6 +86,9 @@ enum Cmd {
         staker: Option<String>,
         #[clap(long, default_value_t = 0)]
         priority_fee: u64,
+        /// Dry-run as this withdraw authority without its key (simulation only)
+        #[clap(long, conflicts_with = "send")]
+        simulate_as: Option<String>,
     },
 }
 
@@ -133,8 +142,12 @@ fn main() -> Result<()> {
             accounts,
             staker,
             priority_fee,
+            simulate_as,
         } => {
-            let signer = load_signer(&keypair_path, "keypair")?;
+            let signer = match simulate_as {
+                Some(pk) => Box::new(NullSigner::new(&Pubkey::from_str(&pk)?)) as Box<dyn Signer>,
+                None => load_signer(&keypair_path, "keypair")?,
+            };
             let staker = staker.map(|s| load_signer(&s, "staker")).transpose()?;
             let only = accounts
                 .iter()
@@ -154,8 +167,12 @@ fn main() -> Result<()> {
             send,
             staker,
             priority_fee,
+            simulate_as,
         } => {
-            let signer = load_signer(&keypair_path, "keypair")?;
+            let signer = match simulate_as {
+                Some(pk) => Box::new(NullSigner::new(&Pubkey::from_str(&pk)?)) as Box<dyn Signer>,
+                None => load_signer(&keypair_path, "keypair")?,
+            };
             let staker = staker.map(|s| load_signer(&s, "staker")).transpose()?;
             run_merge(&rpc, signer.as_ref(), staker.as_deref(), send, priority_fee)
         }
