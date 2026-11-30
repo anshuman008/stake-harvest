@@ -367,6 +367,9 @@ fn execute(
         RpcSimulateTransactionConfig {
             sig_verify: false,
             replace_recent_blockhash: true,
+            // Default is finalized, which lags ~13s: a Jito claim that just landed would make
+            // the withdraw look larger than the balance.
+            commitment: Some(rpc.commitment()),
             ..Default::default()
         },
     )?;
