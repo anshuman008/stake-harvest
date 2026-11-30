@@ -1,3 +1,584 @@
-fn main() {
-    println!("Hello, world!");
+mod chain;
+mod harvest;
+mod jito;
+
+use anyhow::{Context, Result, anyhow};
+use chain::{StakeAcct, short, sol};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+#[allow(deprecated)] // stable in 3.1; 4.x gates it behind `agave-unstable-api`
+use solana_clap_v3_utils::keypair::signer_from_path;
+use solana_commitment_config::CommitmentConfig;
+use solana_rpc_client::rpc_client::RpcClient;
+use solana_rpc_client_api::config::RpcSimulateTransactionConfig;
+use solana_sdk::{
+    instruction::Instruction, message::Message, pubkey::Pubkey, signer::Signer,
+    transaction::Transaction,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+
+#[derive(Parser)]
+#[clap(
+    name = "stake-harvest",
+    version,
+    about = "Find SOL sitting idle in native stake accounts (Jito MEV lands there undelegated) and restake it"
+)]
+struct Cli {
+    /// RPC URL or moniker: m[ainnet-beta], d[evnet], t[estnet], l[ocalhost]. Defaults to $RPC_URL, then mainnet-beta.
+    #[clap(short = 'u', long, global = true)]
+    url: Option<String>,
+    /// Signer: keypair file, usb://ledger, prompt://. Defaults to ~/.config/solana/id.json.
+    #[clap(short = 'k', long, global = true)]
+    keypair: Option<String>,
+    #[clap(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Show idle SOL and recent Jito MEV for every stake account a wallet controls (read-only)
+    Scan {
+        /// Wallet (stake or withdraw authority). Defaults to the signer's pubkey.
+        wallet: Option<String>,
+        /// Jito MEV epochs to check
+        #[clap(long, default_value_t = 10)]
+        jito_epochs: u64,
+        /// Skip the Jito MEV check
+        #[clap(long)]
+        no_jito: bool,
+        /// List every account instead of the top 20
+        #[clap(long)]
+        all: bool,
+    },
+    /// Restake idle SOL: withdraw it and delegate it to the same validator in one transaction.
+    /// Simulates only, unless --send.
+    Harvest {
+        /// Sign and send. Without it, every transaction is only simulated.
+        #[clap(long)]
+        send: bool,
+        /// Only withdraw idle SOL to the wallet; don't restake
+        #[clap(long)]
+        withdraw_only: bool,
+        /// Limit to these stake accounts (repeatable)
+        #[clap(long = "account")]
+        accounts: Vec<String>,
+        /// Stake authority signer, if it differs from the withdraw authority
+        #[clap(long)]
+        staker: Option<String>,
+        /// Priority fee in micro-lamports per compute unit
+        #[clap(long, default_value_t = 0)]
+        priority_fee: u64,
+    },
+    /// Merge activated harvest accounts back into the original stake account.
+    /// Simulates only, unless --send.
+    Merge {
+        #[clap(long)]
+        send: bool,
+        #[clap(long)]
+        staker: Option<String>,
+        #[clap(long, default_value_t = 0)]
+        priority_fee: u64,
+    },
+}
+
+fn resolve_url(url: Option<String>) -> String {
+    let url = url
+        .or_else(|| std::env::var("RPC_URL").ok())
+        .unwrap_or_else(|| "m".into());
+    match url.as_str() {
+        "m" | "mainnet-beta" => "https://api.mainnet-beta.solana.com".into(),
+        "d" | "devnet" => "https://api.devnet.solana.com".into(),
+        "t" | "testnet" => "https://api.testnet.solana.com".into(),
+        "l" | "localhost" => "http://127.0.0.1:8899".into(),
+        _ => url,
+    }
+}
+
+#[allow(deprecated)]
+fn main() -> Result<()> {
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
+    let rpc =
+        RpcClient::new_with_commitment(resolve_url(cli.url.clone()), CommitmentConfig::confirmed());
+    let keypair_path = cli.keypair.clone().unwrap_or_else(|| {
+        format!(
+            "{}/.config/solana/id.json",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let mut wallet_manager = None;
+    let mut load_signer = |path: &str, name: &str| -> Result<Box<dyn Signer>> {
+        signer_from_path(&matches, path, name, &mut wallet_manager)
+            .map_err(|e| anyhow!("{name}: {e}"))
+    };
+
+    match cli.cmd {
+        Cmd::Scan {
+            wallet,
+            jito_epochs,
+            no_jito,
+            all,
+        } => {
+            let wallet = match wallet {
+                Some(w) => Pubkey::from_str(&w).context("wallet must be a base58 pubkey")?,
+                None => load_signer(&keypair_path, "keypair")?.pubkey(),
+            };
+            scan(&rpc, &wallet, if no_jito { 0 } else { jito_epochs }, all)
+        }
+        Cmd::Harvest {
+            send,
+            withdraw_only,
+            accounts,
+            staker,
+            priority_fee,
+        } => {
+            let signer = load_signer(&keypair_path, "keypair")?;
+            let staker = staker.map(|s| load_signer(&s, "staker")).transpose()?;
+            let only = accounts
+                .iter()
+                .map(|a| Pubkey::from_str(a))
+                .collect::<Result<Vec<_>, _>>()?;
+            run_harvest(
+                &rpc,
+                signer.as_ref(),
+                staker.as_deref(),
+                send,
+                withdraw_only,
+                &only,
+                priority_fee,
+            )
+        }
+        Cmd::Merge {
+            send,
+            staker,
+            priority_fee,
+        } => {
+            let signer = load_signer(&keypair_path, "keypair")?;
+            let staker = staker.map(|s| load_signer(&s, "staker")).transpose()?;
+            run_merge(&rpc, signer.as_ref(), staker.as_deref(), send, priority_fee)
+        }
+    }
+}
+
+fn scan(rpc: &RpcClient, wallet: &Pubkey, jito_epochs: u64, all: bool) -> Result<()> {
+    let epoch = rpc.get_epoch_info()?.epoch;
+    let mut accts = chain::stake_accounts(rpc, wallet)?;
+    println!("stake-harvest scan {}   epoch {epoch}", wallet);
+    if accts.is_empty() {
+        println!("no stake accounts with this wallet as stake or withdraw authority");
+        return Ok(());
+    }
+    let y = chain::staking_yield(rpc, &accts, epoch);
+    println!("staking yield {:.2}% APY ({})\n", y.apy * 100.0, y.source);
+
+    let mainnet = rpc.get_genesis_hash()?.to_string() == MAINNET_GENESIS;
+    let leaves = if jito_epochs > 0 && mainnet {
+        let authorities: BTreeSet<Pubkey> = accts.iter().map(|a| a.staker).collect();
+        if authorities.len() > 5 {
+            eprintln!(
+                "note: {} distinct stake authorities; checking Jito MEV for the first 5",
+                authorities.len()
+            );
+        }
+        let authorities = authorities.into_iter().take(5).collect();
+        match jito::leaves(rpc, &authorities, epoch, jito_epochs) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("note: Jito MEV check skipped: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut by_account: BTreeMap<Pubkey, Vec<&jito::Leaf>> = BTreeMap::new();
+    for l in leaves.iter().flatten() {
+        by_account.entry(l.claimant).or_default().push(l);
+    }
+
+    accts.sort_by_key(|a| {
+        (
+            !a.is_staking(),
+            std::cmp::Reverse(a.idle()),
+            std::cmp::Reverse(a.lamports),
+        )
+    });
+    let jito_hdr = if leaves.is_some() {
+        format!("JITO MEV ({jito_epochs} ep)")
+    } else {
+        String::new()
+    };
+    println!(
+        "{:<11}  {:<11}  {:<12}  {:>15}  {:>12}  {:>9}  {}",
+        "ACCOUNT", "VALIDATOR", "STATE", "DELEGATED", "IDLE", "LOST/YR", jito_hdr
+    );
+    // Accounts that are no longer staking are summarised, not listed, unless --all.
+    let listed: Vec<&StakeAcct> = accts.iter().filter(|a| all || a.is_staking()).collect();
+    let shown = if all {
+        listed.len()
+    } else {
+        listed.len().min(20)
+    };
+    for a in &listed[..shown] {
+        let voter = a
+            .delegation
+            .as_ref()
+            .map_or("-".into(), |d| short(&d.voter));
+        let (delegated, idle, lost) = if a.is_staking() {
+            (
+                sol(a.delegated()),
+                sol(a.idle()),
+                format!("{:.2}", a.idle() as f64 / 1e9 * y.apy),
+            )
+        } else {
+            (sol(a.lamports), "-".into(), "-".into())
+        };
+        let mut state = a.state(epoch).to_string();
+        if a.locked(epoch) {
+            state.push('*');
+        }
+        let jito_col = by_account
+            .get(&a.pubkey)
+            .map(|ls| jito_cell(ls))
+            .unwrap_or_default();
+        println!(
+            "{:<11}  {:<11}  {:<12}  {:>15}  {:>12}  {:>9}  {}",
+            short(&a.pubkey),
+            voter,
+            state,
+            delegated,
+            idle,
+            lost,
+            jito_col
+        );
+    }
+    if shown < listed.len() {
+        println!("… {} more staking accounts (--all)", listed.len() - shown);
+    }
+    let resting: Vec<&StakeAcct> = accts.iter().filter(|a| !a.is_staking()).collect();
+    if !all && !resting.is_empty() {
+        let held: u64 = resting.iter().map(|a| a.lamports).sum();
+        println!(
+            "+ {} not staking (deactivating/inactive/undelegated) holding {} SOL (--all to list)",
+            resting.len(),
+            sol(held)
+        );
+    }
+
+    let staking: Vec<&StakeAcct> = accts.iter().filter(|a| a.is_staking()).collect();
+    let idle: u64 = staking.iter().map(|a| a.idle()).sum();
+    let delegated: u64 = staking.iter().map(|a| a.delegated()).sum();
+    println!(
+        "\n{} accounts, {} staking   delegated {} SOL   idle {} SOL   ≈ {:.2} SOL/yr not earned",
+        accts.len(),
+        staking.len(),
+        sol(delegated),
+        sol(idle),
+        idle as f64 / 1e9 * y.apy
+    );
+    if accts.iter().any(|a| a.locked(epoch)) {
+        println!("* under lockup: withdrawing needs the custodian's signature");
+    }
+    if idle > 0 && staking.iter().any(|a| a.withdrawer == *wallet) {
+        println!("restake it: stake-harvest harvest   (simulates first; --send to execute)");
+    }
+    if let Some(leaves) = &leaves {
+        jito_summary(leaves, epoch, jito_epochs);
+    }
+    Ok(())
+}
+
+fn jito_cell(leaves: &[&jito::Leaf]) -> String {
+    use jito::Status::*;
+    let total: u64 = leaves.iter().map(|l| l.amount).sum();
+    let flag = if leaves.iter().any(|l| l.status == Unclaimed) {
+        "unclaimed!"
+    } else if leaves.iter().any(|l| l.status == Pending) {
+        "claim pending"
+    } else if leaves.iter().all(|l| l.status == BelowFloor) {
+        "below floor"
+    } else {
+        "claimed"
+    };
+    format!("{:>10}  {flag}", sol(total))
+}
+
+fn jito_summary(leaves: &[jito::Leaf], epoch: u64, epochs: u64) {
+    use jito::Status::*;
+    let sum = |s: jito::Status| -> (usize, u64) {
+        let v: Vec<_> = leaves.iter().filter(|l| l.status == s).collect();
+        (v.len(), v.iter().map(|l| l.amount).sum())
+    };
+    let (nc, c) = sum(Claimed);
+    let (np, p) = sum(Pending);
+    let (nb, b) = sum(BelowFloor);
+    let (nu, u) = sum(Unclaimed);
+    println!(
+        "\nJito MEV owed to these accounts, tree epochs {}..={}:",
+        epoch.saturating_sub(epochs),
+        epoch - 1
+    );
+    println!("  claimed      {nc:>5} leaves  {:>14} SOL", sol(c));
+    if np > 0 {
+        println!(
+            "  pending      {np:>5} leaves  {:>14} SOL   ← epoch {} still being claimed: don't close these accounts yet",
+            sol(p),
+            epoch - 1
+        );
+    }
+    if nb > 0 {
+        println!(
+            "  below floor  {nb:>5} leaves  {:>14} SOL   (Jito skips leaves under {} lamports)",
+            sol(b),
+            jito::CLAIM_FLOOR
+        );
+    }
+    if nu > 0 {
+        println!(
+            "  unclaimed    {nu:>5} leaves  {:>14} SOL   ← owed but never claimed",
+            sol(u)
+        );
+    }
+}
+
+/// Simulate every transaction; with `send`, sign and send the ones that simulate cleanly.
+fn execute(
+    rpc: &RpcClient,
+    payer: &dyn Signer,
+    signers: &[&dyn Signer],
+    mut ixs: Vec<Instruction>,
+    priority_fee: u64,
+    send: bool,
+) -> Result<bool> {
+    if priority_fee > 0 {
+        ixs.insert(
+            0,
+            solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_price(
+                priority_fee,
+            ),
+        );
+    }
+    let message = Message::new(&ixs, Some(&payer.pubkey()));
+    let mut tx = Transaction::new_unsigned(message);
+    let sim = rpc.simulate_transaction_with_config(
+        &tx,
+        RpcSimulateTransactionConfig {
+            sig_verify: false,
+            replace_recent_blockhash: true,
+            ..Default::default()
+        },
+    )?;
+    if let Some(err) = sim.value.err {
+        println!("    simulation FAILED: {err}");
+        for line in sim
+            .value
+            .logs
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+        {
+            println!("      {line}");
+        }
+        return Ok(false);
+    }
+    println!(
+        "    simulation ok ({} CU)",
+        sim.value.units_consumed.unwrap_or(0)
+    );
+    if !send {
+        return Ok(true);
+    }
+    let required: BTreeSet<Pubkey> = tx.message.account_keys
+        [..tx.message.header.num_required_signatures as usize]
+        .iter()
+        .copied()
+        .collect();
+    let mut use_signers: Vec<&dyn Signer> = Vec::new();
+    for s in signers {
+        if required.contains(&s.pubkey()) && !use_signers.iter().any(|u| u.pubkey() == s.pubkey()) {
+            use_signers.push(*s);
+        }
+    }
+    let blockhash = rpc.get_latest_blockhash()?;
+    tx.try_sign(&use_signers, blockhash).context("signing")?;
+    let sig = rpc.send_and_confirm_transaction_with_spinner(&tx)?;
+    println!("    sent: {sig}");
+    Ok(true)
+}
+
+fn run_harvest(
+    rpc: &RpcClient,
+    signer: &dyn Signer,
+    staker: Option<&dyn Signer>,
+    send: bool,
+    withdraw_only: bool,
+    only: &[Pubkey],
+    priority_fee: u64,
+) -> Result<()> {
+    let withdrawer = signer.pubkey();
+    let epoch = rpc.get_epoch_info()?.epoch;
+    let accts = chain::stake_accounts(rpc, &withdrawer)?;
+    let params = harvest::HarvestParams {
+        withdrawer,
+        staker_signer: staker.map(|s| s.pubkey()),
+        epoch,
+        rent: rpc.get_minimum_balance_for_rent_exemption(chain::STAKE_ACCOUNT_SIZE as usize)?,
+        min_delegation: rpc.get_stake_minimum_delegation()?,
+        withdraw_only,
+        only,
+    };
+    let (planned, skipped) = harvest::plan_harvest(&accts, &params);
+    println!(
+        "stake-harvest harvest   withdraw authority {withdrawer}   epoch {epoch}   {}",
+        if send { "SENDING" } else { "dry run" }
+    );
+
+    let new_keys: Vec<Pubkey> = planned
+        .iter()
+        .filter_map(|p| p.new_account.as_ref().map(|(k, _)| *k))
+        .collect();
+    let mut taken = BTreeSet::new();
+    for chunk in new_keys.chunks(100) {
+        for (k, a) in chunk.iter().zip(rpc.get_multiple_accounts(chunk)?) {
+            if a.is_some() {
+                taken.insert(*k);
+            }
+        }
+    }
+
+    let mut signers: Vec<&dyn Signer> = vec![signer];
+    signers.extend(staker);
+    let (mut ok, mut moved) = (0usize, 0u64);
+    for p in &planned {
+        println!(
+            "\nvalidator {}: {} SOL from {} account(s)",
+            p.voter,
+            sol(p.lamports),
+            p.sources.len()
+        );
+        for (src, l) in &p.sources {
+            println!("    withdraw {:>14} SOL  from {src}", sol(*l));
+        }
+        match &p.new_account {
+            Some((k, seed)) => {
+                if taken.contains(k) {
+                    println!(
+                        "    skip: {k} already exists (harvested this epoch); run again next epoch"
+                    );
+                    continue;
+                }
+                println!(
+                    "    create  {k} (seed {seed}) and delegate {} SOL to {}",
+                    sol(p.lamports),
+                    p.voter
+                );
+            }
+            None => println!("    → to wallet {withdrawer} (withdraw only)"),
+        }
+        if execute(
+            rpc,
+            signer,
+            &signers,
+            p.instructions.clone(),
+            priority_fee,
+            send,
+        )? {
+            ok += 1;
+            moved += p.lamports;
+        }
+    }
+    for s in &skipped {
+        println!(
+            "\nvalidator {}: {} SOL skipped: {}",
+            s.voter,
+            sol(s.lamports),
+            s.reason
+        );
+    }
+    if planned.is_empty() && skipped.is_empty() {
+        println!(
+            "\nnothing to harvest: no idle SOL in stake accounts this wallet can withdraw from"
+        );
+        return Ok(());
+    }
+    let verb = if send { "harvested" } else { "would harvest" };
+    println!("\n{verb} {} SOL in {ok} transaction(s)", sol(moved));
+    if !send && ok > 0 {
+        println!("run again with --send to execute");
+    }
+    if send && ok > 0 && !withdraw_only {
+        println!("next epoch, once the new accounts are active: stake-harvest merge --send");
+    }
+    Ok(())
+}
+
+fn run_merge(
+    rpc: &RpcClient,
+    signer: &dyn Signer,
+    staker: Option<&dyn Signer>,
+    send: bool,
+    priority_fee: u64,
+) -> Result<()> {
+    let withdrawer = signer.pubkey();
+    let epoch = rpc.get_epoch_info()?.epoch;
+    let accts = chain::stake_accounts(rpc, &withdrawer)?;
+    let merges = harvest::plan_merge(&accts, &withdrawer);
+    println!(
+        "stake-harvest merge   withdraw authority {withdrawer}   epoch {epoch}   {}",
+        if send { "SENDING" } else { "dry run" }
+    );
+    if merges.is_empty() {
+        println!("\nno harvest accounts to merge");
+        return Ok(());
+    }
+    let mut signers: Vec<&dyn Signer> = vec![signer];
+    signers.extend(staker);
+    let mut ok = 0;
+    for m in &merges {
+        println!(
+            "\nvalidator {}: merge {} ({} SOL) into {}",
+            m.voter,
+            m.source,
+            sol(m.lamports),
+            m.destination
+        );
+        if m.rent_returned > 0 {
+            println!(
+                "    return {} SOL rent reserve to {withdrawer}",
+                sol(m.rent_returned)
+            );
+        }
+        if !signers.iter().any(|s| s.pubkey() == m.staker) {
+            println!(
+                "    skip: stake authority {} must sign; pass --staker",
+                m.staker
+            );
+            continue;
+        }
+        if execute(
+            rpc,
+            signer,
+            &signers,
+            m.instructions.clone(),
+            priority_fee,
+            send,
+        )? {
+            ok += 1;
+        } else {
+            println!(
+                "    (a harvest account can only merge once fully active: the epoch after it was created)"
+            );
+        }
+    }
+    if !send && ok > 0 {
+        println!("\nrun again with --send to execute");
+    }
+    if ok == 0 {
+        println!("\nnothing ready to merge yet");
+    }
+    Ok(())
 }
