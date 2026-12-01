@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+const PACKET_DATA_SIZE: u64 = 1232;
 
 #[derive(Parser)]
 #[clap(
@@ -405,8 +406,15 @@ fn execute(
         }
         return Ok(false);
     }
+    let size = bincode::serialized_size(&tx).unwrap_or(0);
+    if size > PACKET_DATA_SIZE {
+        println!(
+            "    transaction is {size} bytes, over the {PACKET_DATA_SIZE}-byte limit; use --account to split"
+        );
+        return Ok(false);
+    }
     println!(
-        "    simulation ok ({} CU)",
+        "    simulation ok ({} CU, {size} bytes)",
         sim.value.units_consumed.unwrap_or(0)
     );
     if !send {
