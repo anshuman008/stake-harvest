@@ -272,3 +272,209 @@ pub fn plan_merge(accts: &[StakeAcct], withdrawer: &Pubkey) -> Vec<PlannedMerge>
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::{Delegation, StakeAcct};
+
+    const SOL: u64 = 1_000_000_000;
+    const RENT: u64 = 2_282_880;
+
+    fn acct(
+        pubkey: Pubkey,
+        wallet: Pubkey,
+        voter: Pubkey,
+        stake: u64,
+        idle: u64,
+        activation_epoch: u64,
+    ) -> StakeAcct {
+        StakeAcct {
+            pubkey,
+            lamports: stake + RENT + idle,
+            rent: RENT,
+            staker: wallet,
+            withdrawer: wallet,
+            lockup: Lockup::default(),
+            delegation: Some(Delegation {
+                voter,
+                stake,
+                activation_epoch,
+                deactivation_epoch: u64::MAX,
+            }),
+        }
+    }
+
+    fn params(wallet: Pubkey) -> HarvestParams<'static> {
+        HarvestParams {
+            withdrawer: wallet,
+            staker_signer: None,
+            epoch: 1104,
+            rent: RENT,
+            min_delegation: SOL,
+            withdraw_only: false,
+            only: &[],
+        }
+    }
+
+    #[test]
+    fn seed_fits_and_is_deterministic() {
+        let t = Pubkey::new_unique();
+        // 10-digit epochs are ~27,000 years away at today's epoch length.
+        let s = seed(9_999_999_999, MAX_CHUNKS - 1, &t);
+        assert!(s.len() <= 32, "{s} is {} bytes", s.len());
+        let w = Pubkey::new_unique();
+        assert_eq!(
+            derive(&w, &seed(1104, 0, &t)),
+            derive(&w, &seed(1104, 0, &t))
+        );
+        assert_ne!(
+            derive(&w, &seed(1104, 0, &t)),
+            derive(&w, &seed(1105, 0, &t))
+        );
+    }
+
+    #[test]
+    fn withdrawable_reserves_the_larger_rent() {
+        let a = acct(
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            10 * SOL,
+            SOL,
+            1,
+        );
+        assert_eq!(a.idle(), SOL);
+        assert_eq!(a.withdrawable(RENT), SOL);
+        assert_eq!(a.withdrawable(RENT + 1000), SOL - 1000);
+        assert_eq!(a.withdrawable(RENT - 1000), SOL);
+    }
+
+    #[test]
+    fn deactivating_accounts_are_never_harvested() {
+        let (w, v) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let mut a = acct(Pubkey::new_unique(), w, v, 10 * SOL, 2 * SOL, 1);
+        a.delegation.as_mut().unwrap().deactivation_epoch = 1103;
+        assert_eq!(a.idle(), 0);
+        let (planned, skipped) = plan_harvest(&[a], &params(w));
+        assert!(planned.is_empty() && skipped.is_empty());
+    }
+
+    #[test]
+    fn pools_small_idle_on_one_validator_into_one_new_account() {
+        let (w, v) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let big = acct(Pubkey::new_unique(), w, v, 50 * SOL, SOL / 2, 1);
+        let small = acct(Pubkey::new_unique(), w, v, 5 * SOL, SOL * 6 / 10, 1);
+        let (planned, skipped) = plan_harvest(&[big.clone(), small], &params(w));
+        assert!(skipped.is_empty());
+        assert_eq!(planned.len(), 1);
+        let p = &planned[0];
+        assert_eq!(p.lamports, SOL / 2 + SOL * 6 / 10);
+        assert_eq!(p.sources.len(), 2);
+        // Seeded off the largest account, so merge knows where it goes.
+        let (new, seed_str) = p.new_account.clone().unwrap();
+        assert_eq!(seed_str, seed(1104, 0, &big.pubkey));
+        assert_eq!(new, derive(&w, &seed_str));
+    }
+
+    #[test]
+    fn below_minimum_is_skipped_unless_withdraw_only() {
+        let (w, v) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let a = acct(Pubkey::new_unique(), w, v, 10 * SOL, SOL / 2, 1);
+        let (planned, skipped) = plan_harvest(std::slice::from_ref(&a), &params(w));
+        assert!(planned.is_empty());
+        assert_eq!(skipped.len(), 1);
+        let mut p = params(w);
+        p.withdraw_only = true;
+        let (planned, _) = plan_harvest(&[a], &p);
+        assert_eq!(planned.len(), 1);
+        assert!(planned[0].new_account.is_none());
+    }
+
+    #[test]
+    fn separate_staker_must_sign() {
+        let (w, v, staker) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let mut a = acct(Pubkey::new_unique(), w, v, 10 * SOL, 2 * SOL, 1);
+        a.staker = staker;
+        let (planned, skipped) = plan_harvest(std::slice::from_ref(&a), &params(w));
+        assert!(planned.is_empty() && skipped[0].reason.contains("--staker"));
+        let mut p = params(w);
+        p.staker_signer = Some(staker);
+        assert_eq!(plan_harvest(&[a], &p).0.len(), 1);
+    }
+
+    #[test]
+    fn chunks_respect_the_per_transaction_cap() {
+        let (w, v) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let accts: Vec<_> = (0..MAX_SOURCES_PER_TX + 3)
+            .map(|_| acct(Pubkey::new_unique(), w, v, 10 * SOL, SOL, 1))
+            .collect();
+        let (planned, _) = plan_harvest(&accts, &params(w));
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].sources.len(), MAX_SOURCES_PER_TX);
+        assert_ne!(
+            planned[0].new_account.as_ref().unwrap().0,
+            planned[1].new_account.as_ref().unwrap().0
+        );
+    }
+
+    #[test]
+    fn merge_finds_only_accounts_this_tool_created() {
+        let (w, v) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let target = acct(Pubkey::new_unique(), w, v, 50 * SOL, 0, 1);
+        let ours = acct(
+            derive(&w, &seed(1104, 0, &target.pubkey)),
+            w,
+            v,
+            2 * SOL,
+            0,
+            1104,
+        );
+        let landed_late = acct(
+            derive(&w, &seed(1104, 1, &target.pubkey)),
+            w,
+            v,
+            2 * SOL,
+            0,
+            1105,
+        );
+        let stranger = acct(Pubkey::new_unique(), w, v, 2 * SOL, 0, 1104);
+        let merges = plan_merge(
+            &[target.clone(), ours.clone(), landed_late.clone(), stranger],
+            &w,
+        );
+        let mut sources: Vec<_> = merges.iter().map(|m| m.source).collect();
+        sources.sort();
+        let mut expected = vec![ours.pubkey, landed_late.pubkey];
+        expected.sort();
+        assert_eq!(sources, expected);
+        assert!(
+            merges
+                .iter()
+                .all(|m| m.destination == target.pubkey && m.rent_returned == RENT)
+        );
+    }
+
+    #[test]
+    fn batch_cap_matches_merge_search() {
+        let (w, v) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let n = MAX_SOURCES_PER_TX * MAX_CHUNKS + 5;
+        let accts: Vec<_> = (0..n)
+            .map(|_| acct(Pubkey::new_unique(), w, v, 10 * SOL, SOL, 1))
+            .collect();
+        let (planned, skipped) = plan_harvest(&accts, &params(w));
+        assert_eq!(planned.len(), MAX_CHUNKS);
+        assert!(skipped[0].reason.contains("5 more"));
+        // Every account harvest creates must be discoverable by merge.
+        let mut after = accts.clone();
+        for p in &planned {
+            let (pk, _) = p.new_account.clone().unwrap();
+            after.push(acct(pk, w, v, p.lamports - RENT, 0, 1104));
+        }
+        assert_eq!(plan_merge(&after, &w).len(), MAX_CHUNKS);
+    }
+}
