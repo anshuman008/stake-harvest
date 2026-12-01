@@ -8,11 +8,16 @@ use solana_rpc_client_api::{
     filter::{Memcmp, RpcFilterType},
 };
 use solana_sdk::pubkey::Pubkey;
-use solana_stake_interface::state::{Lockup, StakeStateV2};
+use solana_stake_interface::{
+    stake_history::StakeHistory,
+    state::{Delegation as RawDelegation, Lockup, StakeActivationStatus, StakeStateV2},
+};
 use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const STAKE_ACCOUNT_SIZE: u64 = StakeStateV2::size_of() as u64;
+const STAKE_HISTORY_SYSVAR: &str = "SysvarStakeHistory1111111111111111111111111";
 const STAKER_OFFSET: usize = 12;
 const WITHDRAWER_OFFSET: usize = 44;
 
@@ -91,6 +96,58 @@ impl StakeAcct {
             .map_or(0, |d| d.as_secs() as i64);
         self.lockup.unix_timestamp > now || self.lockup.epoch > epoch
     }
+
+    /// Warmup/cooldown status at `epoch`, exactly as the stake program computes it.
+    pub fn activation(&self, epoch: u64, history: &StakeHistory) -> StakeActivationStatus {
+        match &self.delegation {
+            None => StakeActivationStatus::default(),
+            Some(d) => RawDelegation {
+                voter_pubkey: d.voter,
+                stake: d.stake,
+                activation_epoch: d.activation_epoch,
+                deactivation_epoch: d.deactivation_epoch,
+                ..RawDelegation::default()
+            }
+            // Stake program 5.x applies the reduced warmup/cooldown rate to every epoch.
+            .stake_activating_and_deactivating(epoch, history, Some(0)),
+        }
+    }
+
+    /// Stake that counted (and so earned inflation and Jito MEV) during `epoch`.
+    pub fn effective(&self, epoch: u64, history: &StakeHistory) -> u64 {
+        self.activation(epoch, history).effective
+    }
+
+    /// What MoveStake / MoveLamports / Merge call `FullyActive`.
+    pub fn fully_active(&self, epoch: u64, history: &StakeHistory) -> bool {
+        let s = self.activation(epoch, history);
+        self.is_staking() && s.activating == 0 && s.effective == self.delegated()
+    }
+
+    /// No stake left in any state: what those instructions call `Inactive`.
+    pub fn fully_inactive(&self, epoch: u64, history: &StakeHistory) -> bool {
+        let s = self.activation(epoch, history);
+        s.effective == 0 && s.activating == 0 && s.deactivating == 0
+    }
+}
+
+pub fn stake_history(rpc: &RpcClient) -> Result<StakeHistory> {
+    let account = rpc
+        .get_account(&Pubkey::from_str(STAKE_HISTORY_SYSVAR)?)
+        .context("reading the StakeHistory sysvar")?;
+    Ok(bincode::deserialize(&account.data)?)
+}
+
+pub fn stake_account(rpc: &RpcClient, pubkey: &Pubkey) -> Result<StakeAcct> {
+    let a = rpc
+        .get_account(pubkey)
+        .with_context(|| format!("stake account {pubkey}"))?;
+    anyhow::ensure!(
+        a.owner == solana_stake_interface::program::ID,
+        "{pubkey} is not a stake account"
+    );
+    decode(*pubkey, a.lamports, &a.data)
+        .with_context(|| format!("{pubkey} is not an initialized stake account"))
 }
 
 pub fn decode(pubkey: Pubkey, lamports: u64, data: &[u8]) -> Option<StakeAcct> {
