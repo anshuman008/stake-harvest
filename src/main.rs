@@ -92,6 +92,30 @@ enum Cmd {
         #[clap(long, conflicts_with = "send")]
         simulate_as: Option<String>,
     },
+    /// Compound idle SOL using only the stake authority: MoveLamports into a helper account,
+    /// delegate it, MoveStake it back next epoch. The withdraw key is never needed.
+    /// Simulates only, unless --send.
+    Compound {
+        #[clap(long)]
+        send: bool,
+        /// Keep running: compound once per epoch, after rewards and Jito claims land
+        #[clap(long)]
+        watch: bool,
+        /// With --watch: minutes to wait after each epoch starts (Jito claims take ~2h)
+        #[clap(long, default_value_t = 150)]
+        settle_minutes: u64,
+        /// With --watch: seconds between epoch checks
+        #[clap(long, default_value_t = 300, hide = true)]
+        poll_secs: u64,
+        /// Limit to these stake accounts (repeatable)
+        #[clap(long = "account")]
+        accounts: Vec<String>,
+        #[clap(long, default_value_t = 0)]
+        priority_fee: u64,
+        /// Dry-run as this stake authority without its key (simulation only)
+        #[clap(long, conflicts_with = "send")]
+        simulate_as: Option<String>,
+    },
 }
 
 fn resolve_url(url: Option<String>) -> String {
@@ -178,7 +202,35 @@ fn main() -> Result<()> {
             let staker = staker.map(|s| load_signer(&s, "staker")).transpose()?;
             run_merge(&rpc, signer.as_ref(), staker.as_deref(), send, priority_fee)
         }
+        Cmd::Compound {
+            send,
+            watch,
+            settle_minutes,
+            poll_secs,
+            accounts,
+            priority_fee,
+            simulate_as,
+        } => {
+            let signer = match simulate_as {
+                Some(pk) => Box::new(NullSigner::new(&Pubkey::from_str(&pk)?)) as Box<dyn Signer>,
+                None => load_signer(&keypair_path, "keypair")?,
+            };
+            let only = parse_pubkeys(&accounts)?;
+            loop {
+                let epoch = run_compound(&rpc, signer.as_ref(), &only, send, priority_fee)?;
+                if !watch {
+                    return Ok(());
+                }
+                wait_for_next_epoch(&rpc, epoch, poll_secs, settle_minutes)?;
+            }
+        }
     }
+}
+
+fn parse_pubkeys(v: &[String]) -> Result<Vec<Pubkey>> {
+    v.iter()
+        .map(|a| Pubkey::from_str(a).with_context(|| format!("{a} is not a pubkey")))
+        .collect()
 }
 
 fn scan(rpc: &RpcClient, wallet: &Pubkey, jito_epochs: u64, all: bool) -> Result<()> {
@@ -610,4 +662,123 @@ fn run_merge(
         println!("\nnothing ready to merge yet");
     }
     Ok(())
+}
+
+fn wait_for_next_epoch(
+    rpc: &RpcClient,
+    epoch: u64,
+    poll_secs: u64,
+    settle_minutes: u64,
+) -> Result<()> {
+    println!(
+        "\nwatching: next run after epoch {} starts + {settle_minutes} min",
+        epoch + 1
+    );
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(poll_secs.max(1)));
+        match rpc.get_epoch_info() {
+            Ok(info) if info.epoch > epoch => break,
+            Ok(_) => {}
+            Err(e) => eprintln!("rpc error while waiting (will retry): {e}"),
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_secs(settle_minutes * 60));
+    Ok(())
+}
+
+/// One compound pass over every stake account this key is the stake authority of.
+/// Returns the epoch it ran in.
+fn run_compound(
+    rpc: &RpcClient,
+    signer: &dyn Signer,
+    only: &[Pubkey],
+    send: bool,
+    priority_fee: u64,
+) -> Result<u64> {
+    let staker = signer.pubkey();
+    let epoch = rpc.get_epoch_info()?.epoch;
+    let history = chain::stake_history(rpc)?;
+    let accts = chain::stake_accounts(rpc, &staker)?;
+    let by_key: BTreeMap<Pubkey, &StakeAcct> = accts.iter().map(|a| (a.pubkey, a)).collect();
+    let helpers: BTreeSet<Pubkey> = accts
+        .iter()
+        .map(|a| compound::helper_address(&staker, &a.pubkey))
+        .collect();
+    let ctx = compound::Ctx {
+        staker,
+        epoch,
+        history: &history,
+        rent: rpc.get_minimum_balance_for_rent_exemption(chain::STAKE_ACCOUNT_SIZE as usize)?,
+        min_delegation: rpc.get_stake_minimum_delegation()?,
+    };
+    println!(
+        "stake-harvest compound   stake authority {staker}   epoch {epoch}   {}",
+        if send { "SENDING" } else { "dry run" }
+    );
+    let mains = accts.iter().filter(|a| {
+        a.staker == staker
+            && a.is_staking()
+            && !helpers.contains(&a.pubkey)
+            && (only.is_empty() || only.contains(&a.pubkey))
+    });
+    let (mut acted, mut restaked, mut moved_back, mut waiting) = (0, 0u64, 0u64, Vec::new());
+    for main in mains {
+        let helper = by_key
+            .get(&compound::helper_address(&staker, &main.pubkey))
+            .copied();
+        match compound::plan(main, helper, &ctx) {
+            compound::Outcome::Wait { main, reason } => waiting.push((main, reason)),
+            compound::Outcome::Act(p) => {
+                println!("\n{} on {}", p.main, short(&p.voter));
+                if p.moved_back > 0 {
+                    println!(
+                        "    move stake  {:>14} SOL  helper → account (last epoch's batch)",
+                        sol(p.moved_back)
+                    );
+                }
+                if p.restaked > 0 {
+                    if p.create_helper {
+                        println!(
+                            "    create helper {} (seed {})",
+                            p.helper,
+                            compound::helper_seed(&p.main)
+                        );
+                    }
+                    println!(
+                        "    restake     {:>14} SOL  account → helper, delegated to the same validator",
+                        sol(p.restaked)
+                    );
+                }
+                if let Some(note) = &p.note {
+                    println!("    {note}");
+                }
+                if execute(rpc, signer, &[signer], p.instructions, priority_fee, send)? {
+                    acted += 1;
+                    restaked += p.restaked;
+                    moved_back += p.moved_back;
+                }
+            }
+        }
+    }
+    if !waiting.is_empty() {
+        println!("\nnothing to do yet:");
+        for (pk, reason) in waiting.iter().take(20) {
+            println!("    {}  {reason}", short(pk));
+        }
+        if waiting.len() > 20 {
+            println!("    … {} more", waiting.len() - 20);
+        }
+    }
+    let verb = if send { "" } else { "would " };
+    println!(
+        "\n{verb}restake {} SOL and move back {} SOL in {acted} transaction(s); no withdraw key used",
+        sol(restaked),
+        sol(moved_back)
+    );
+    if !send && acted > 0 {
+        println!(
+            "run again with --send to execute (or --send --watch to keep compounding every epoch)"
+        );
+    }
+    Ok(epoch)
 }
