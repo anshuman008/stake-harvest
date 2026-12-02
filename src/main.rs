@@ -446,6 +446,9 @@ fn execute(
     )?;
     if let Some(err) = sim.value.err {
         println!("    simulation FAILED: {err}");
+        if let Some(hint) = stake_error_hint(&err.to_string(), &tx) {
+            println!("    → {hint}");
+        }
         for line in sim
             .value
             .logs
@@ -662,6 +665,67 @@ fn run_merge(
         println!("\nnothing ready to merge yet");
     }
     Ok(())
+}
+
+/// StakeError variants, in declaration order (solana-stake-interface).
+const STAKE_ERRORS: [(&str, &str); 17] = [
+    ("NoCreditsToRedeem", ""),
+    (
+        "LockupInForce",
+        "the account is under lockup; the custodian must sign",
+    ),
+    ("AlreadyDeactivated", ""),
+    ("TooSoonToRedelegate", ""),
+    ("InsufficientStake", ""),
+    (
+        "MergeTransientStake",
+        "an account is partly activated or deactivating",
+    ),
+    (
+        "MergeMismatch",
+        "accounts can't be combined yet: one is still activating or deactivating",
+    ),
+    ("CustodianMissing", ""),
+    ("CustodianSignatureMissing", ""),
+    ("InsufficientReferenceVotes", ""),
+    (
+        "VoteAddressMismatch",
+        "the accounts are delegated to different validators",
+    ),
+    ("MinimumDelinquentEpochsForDeactivationNotMet", ""),
+    ("InsufficientDelegation", "below the minimum delegation"),
+    ("RedelegateTransientOrInactiveStake", ""),
+    ("RedelegateToSameVoteAccount", ""),
+    (
+        "RedelegatedStakeMustFullyActivateBeforeDeactivationIsPermitted",
+        "",
+    ),
+    (
+        "EpochRewardsActive",
+        "rewards are being paid at the start of the epoch; retry in a few minutes",
+    ),
+];
+
+/// "Error processing Instruction N: custom program error: 0xX" from the stake program → name.
+fn stake_error_hint(err: &str, tx: &Transaction) -> Option<String> {
+    let rest = err.split("Instruction ").nth(1)?;
+    let (idx, rest) = rest.split_once(':')?;
+    let code = rest.split("custom program error: 0x").nth(1)?;
+    let code = u32::from_str_radix(code.trim(), 16).ok()? as usize;
+    let ix = tx
+        .message
+        .instructions
+        .get(idx.trim().parse::<usize>().ok()?)?;
+    let program = tx.message.account_keys.get(ix.program_id_index as usize)?;
+    if *program != solana_stake_interface::program::ID {
+        return None;
+    }
+    let (name, why) = STAKE_ERRORS.get(code)?;
+    Some(if why.is_empty() {
+        format!("StakeError::{name}")
+    } else {
+        format!("StakeError::{name}: {why}")
+    })
 }
 
 fn wait_for_next_epoch(
