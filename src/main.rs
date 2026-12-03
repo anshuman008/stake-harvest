@@ -117,6 +117,42 @@ enum Cmd {
         #[clap(long, conflicts_with = "send")]
         simulate_as: Option<String>,
     },
+    /// Deactivate stake accounts (stake authority). Simulates only, unless --send.
+    Unstake {
+        #[clap(required = true)]
+        accounts: Vec<String>,
+        #[clap(long)]
+        send: bool,
+        #[clap(long, default_value_t = 0)]
+        priority_fee: u64,
+        /// Dry-run as this stake authority without its key (simulation only)
+        #[clap(long, conflicts_with = "send")]
+        simulate_as: Option<String>,
+    },
+    /// Close a deactivated stake account, but only after Jito has paid its last MEV.
+    /// Simulates only, unless --send.
+    Withdraw {
+        account: String,
+        /// Destination (defaults to the withdraw authority)
+        #[clap(long)]
+        to: Option<String>,
+        #[clap(long)]
+        send: bool,
+        /// Keep checking until it is safe, then withdraw
+        #[clap(long)]
+        wait: bool,
+        /// Skip the Jito payout check
+        #[clap(long)]
+        force: bool,
+        /// With --wait: seconds between checks
+        #[clap(long, default_value_t = 600, hide = true)]
+        poll_secs: u64,
+        #[clap(long, default_value_t = 0)]
+        priority_fee: u64,
+        /// Dry-run as this withdraw authority without its key (simulation only)
+        #[clap(long, conflicts_with = "send")]
+        simulate_as: Option<String>,
+    },
 }
 
 fn resolve_url(url: Option<String>) -> String {
@@ -225,6 +261,53 @@ fn main() -> Result<()> {
                 wait_for_next_epoch(&rpc, epoch, poll_secs, settle_minutes)?;
             }
         }
+        Cmd::Unstake {
+            accounts,
+            send,
+            priority_fee,
+            simulate_as,
+        } => {
+            let signer = match simulate_as {
+                Some(pk) => Box::new(NullSigner::new(&Pubkey::from_str(&pk)?)) as Box<dyn Signer>,
+                None => load_signer(&keypair_path, "keypair")?,
+            };
+            run_unstake(
+                &rpc,
+                signer.as_ref(),
+                &parse_pubkeys(&accounts)?,
+                send,
+                priority_fee,
+            )
+        }
+        Cmd::Withdraw {
+            account,
+            to,
+            send,
+            wait,
+            force,
+            poll_secs,
+            priority_fee,
+            simulate_as,
+        } => {
+            let signer = match simulate_as {
+                Some(pk) => Box::new(NullSigner::new(&Pubkey::from_str(&pk)?)) as Box<dyn Signer>,
+                None => load_signer(&keypair_path, "keypair")?,
+            };
+            let to = to.map(|t| Pubkey::from_str(&t)).transpose()?;
+            run_withdraw(
+                &rpc,
+                signer.as_ref(),
+                &Pubkey::from_str(&account)?,
+                to,
+                WithdrawOpts {
+                    send,
+                    wait,
+                    force,
+                    poll_secs,
+                    priority_fee,
+                },
+            )
+        }
     }
 }
 
@@ -232,6 +315,10 @@ fn parse_pubkeys(v: &[String]) -> Result<Vec<Pubkey>> {
     v.iter()
         .map(|a| Pubkey::from_str(a).with_context(|| format!("{a} is not a pubkey")))
         .collect()
+}
+
+fn is_mainnet(rpc: &RpcClient) -> Result<bool> {
+    Ok(rpc.get_genesis_hash()?.to_string() == MAINNET_GENESIS)
 }
 
 fn scan(rpc: &RpcClient, wallet: &Pubkey, jito_epochs: u64, all: bool) -> Result<()> {
@@ -846,4 +933,132 @@ fn run_compound(
         );
     }
     Ok(epoch)
+}
+
+fn run_unstake(
+    rpc: &RpcClient,
+    signer: &dyn Signer,
+    accounts: &[Pubkey],
+    send: bool,
+    priority_fee: u64,
+) -> Result<()> {
+    let epoch = rpc.get_epoch_info()?.epoch;
+    println!(
+        "stake-harvest unstake   stake authority {}   epoch {epoch}   {}",
+        signer.pubkey(),
+        if send { "SENDING" } else { "dry run" }
+    );
+    for pk in accounts {
+        let a = chain::stake_account(rpc, pk)?;
+        println!("\n{pk}: {} SOL delegated", sol(a.delegated()));
+        if !a.is_staking() {
+            println!("    skip: not delegated (already deactivating or inactive)");
+            continue;
+        }
+        if a.staker != signer.pubkey() {
+            println!("    skip: stake authority is {}", a.staker);
+            continue;
+        }
+        let ix = solana_stake_interface::instruction::deactivate_stake(pk, &a.staker);
+        if execute(rpc, signer, &[signer], vec![ix], priority_fee, send)? {
+            println!(
+                "    withdrawable from epoch {} at the earliest. Jito pays epoch {epoch}'s MEV during that epoch,",
+                epoch + 1
+            );
+            println!("    so close it with:  stake-harvest withdraw {pk} --wait --send");
+        }
+    }
+    Ok(())
+}
+
+struct WithdrawOpts {
+    send: bool,
+    wait: bool,
+    force: bool,
+    poll_secs: u64,
+    priority_fee: u64,
+}
+
+fn run_withdraw(
+    rpc: &RpcClient,
+    signer: &dyn Signer,
+    account: &Pubkey,
+    to: Option<Pubkey>,
+    o: WithdrawOpts,
+) -> Result<()> {
+    let withdrawer = signer.pubkey();
+    let to = to.unwrap_or(withdrawer);
+    let mainnet = is_mainnet(rpc)?;
+    loop {
+        let epoch = rpc.get_epoch_info()?.epoch;
+        let history = chain::stake_history(rpc)?;
+        let a = chain::stake_account(rpc, account)?;
+        println!(
+            "stake-harvest withdraw {account}   epoch {epoch}   {}   balance {} SOL",
+            a.state(epoch),
+            sol(a.lamports)
+        );
+        anyhow::ensure!(
+            a.withdrawer == withdrawer,
+            "withdraw authority is {}, not {withdrawer}",
+            a.withdrawer
+        );
+        if a.is_staking() {
+            println!("still delegated: run `stake-harvest unstake {account}` first");
+            println!(
+                "(to take only the idle SOL and keep staking: stake-harvest harvest --withdraw-only)"
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !a.locked(epoch),
+            "under lockup until {:?}; the custodian must sign",
+            a.lockup
+        );
+        let status = exit::check(rpc, &a, epoch, &history, mainnet)?;
+        for (e, j) in &status.epochs {
+            println!(
+                "    epoch {e}  {:<4}  {}",
+                if j.safe() { "ok" } else { "WAIT" },
+                j.describe()
+            );
+        }
+        if status.earning_now {
+            println!(
+                "    epoch {epoch}  WAIT  stake still counts this epoch; its MEV is paid during epoch {}",
+                epoch + 1
+            );
+        }
+        let safe = o.force || status.safe();
+        if status.withdrawable && safe {
+            println!("\nclose: withdraw all {} SOL to {to}", sol(a.lamports));
+            let ix = solana_stake_interface::instruction::withdraw(
+                account,
+                &withdrawer,
+                &to,
+                a.lamports,
+                None,
+            );
+            if execute(rpc, signer, &[signer], vec![ix], o.priority_fee, o.send)? && !o.send {
+                println!("run again with --send to execute");
+            }
+            return Ok(());
+        }
+        let why = if !status.withdrawable {
+            "still cooling down"
+        } else {
+            "Jito hasn't paid out yet"
+        };
+        if !o.wait {
+            println!(
+                "\nnot safe to close yet ({why}). Re-run later, or add --wait to close it as soon as it is."
+            );
+            return Ok(());
+        }
+        println!(
+            "\nnot safe yet ({why}); checking again in {} min\n",
+            o.poll_secs / 60
+        );
+        std::thread::sleep(std::time::Duration::from_secs(o.poll_secs.max(1)));
+    }
 }
