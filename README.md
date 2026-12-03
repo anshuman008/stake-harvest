@@ -12,7 +12,7 @@ transaction, without touching your delegated principal. It can also report wheth
 recent Jito MEV was actually claimed.
 
 ```
-$ stake-harvest scan G9WnFE63RCS8tMxumc7M8eExYnvj2iehTEMLgV89EGg7
+$ stake-harvest scan <WALLET>
 staking yield 5.37% APY (your last inflation reward)
 
 ACCOUNT      VALIDATOR    STATE               DELEGATED          IDLE    LOST/YR  JITO MEV (10 ep)
