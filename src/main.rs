@@ -1,5 +1,6 @@
 mod chain;
 mod compound;
+mod exit;
 mod harvest;
 mod jito;
 
