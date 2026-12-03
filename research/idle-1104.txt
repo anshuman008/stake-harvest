@@ -1,0 +1,14 @@
+Network scan, epoch 1104 (2026-12-04), research/netscan.py
+getProgramAccounts(Stake, voter = each of 673 vote accounts), delegated + not deactivating
+
+stake accounts             1,300,717   (1,060,747 still staking)
+delegated                421,202,167 SOL
+idle (undelegated)         1,350,587 SOL   0.32% of delegated
+  top 10 accounts            538,134 SOL   (largest: 186k idle on 21k staked; deliberate)
+  idle <= 2% of own stake    609,885 SOL   in 418,904 accounts  (MEV-shaped)
+accounts with >= 1 SOL idle   30,150
+
+MEV-shaped idle, grouped by wallet + validator (280,225 groups):
+  restakeable from one account          20,579
+  restakeable only by pooling            2,834   (4,531 SOL)
+  under 1 SOL even pooled              256,812   (25,056 SOL)
