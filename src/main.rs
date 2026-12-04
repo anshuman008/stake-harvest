@@ -38,6 +38,10 @@ struct Cli {
     /// Signer: keypair file, usb://ledger, prompt://. Defaults to ~/.config/solana/id.json.
     #[clap(short = 'k', long, global = true)]
     keypair: Option<String>,
+    /// Pays transaction fees instead of the signer, e.g. when a cold withdraw key holds no SOL.
+    /// With --simulate-as, a pubkey is enough.
+    #[clap(long, global = true)]
+    fee_payer: Option<String>,
     #[clap(subcommand)]
     cmd: Cmd,
 }
@@ -155,6 +159,19 @@ enum Cmd {
     },
 }
 
+impl Cmd {
+    fn simulate_as(&self) -> Option<&String> {
+        match self {
+            Cmd::Scan { .. } => None,
+            Cmd::Harvest { simulate_as, .. }
+            | Cmd::Merge { simulate_as, .. }
+            | Cmd::Compound { simulate_as, .. }
+            | Cmd::Unstake { simulate_as, .. }
+            | Cmd::Withdraw { simulate_as, .. } => simulate_as.as_ref(),
+        }
+    }
+}
+
 fn resolve_url(url: Option<String>) -> String {
     let url = url
         .or_else(|| std::env::var("RPC_URL").ok())
@@ -184,6 +201,13 @@ fn main() -> Result<()> {
     let mut load_signer = |path: &str, name: &str| -> Result<Box<dyn Signer>> {
         signer_from_path(&matches, path, name, &mut wallet_manager)
             .map_err(|e| anyhow!("{name}: {e}"))
+    };
+    let fee_payer: Option<Box<dyn Signer>> = match &cli.fee_payer {
+        None => None,
+        Some(p) => Some(match Pubkey::from_str(p) {
+            Ok(pk) if cli.cmd.simulate_as().is_some() => Box::new(NullSigner::new(&pk)),
+            _ => load_signer(p, "fee-payer")?,
+        }),
     };
 
     match cli.cmd {
@@ -219,6 +243,7 @@ fn main() -> Result<()> {
             run_harvest(
                 &rpc,
                 signer.as_ref(),
+                fee_payer.as_deref().unwrap_or(signer.as_ref()),
                 staker.as_deref(),
                 send,
                 withdraw_only,
@@ -237,7 +262,14 @@ fn main() -> Result<()> {
                 None => load_signer(&keypair_path, "keypair")?,
             };
             let staker = staker.map(|s| load_signer(&s, "staker")).transpose()?;
-            run_merge(&rpc, signer.as_ref(), staker.as_deref(), send, priority_fee)
+            run_merge(
+                &rpc,
+                signer.as_ref(),
+                fee_payer.as_deref().unwrap_or(signer.as_ref()),
+                staker.as_deref(),
+                send,
+                priority_fee,
+            )
         }
         Cmd::Compound {
             send,
@@ -254,7 +286,14 @@ fn main() -> Result<()> {
             };
             let only = parse_pubkeys(&accounts)?;
             loop {
-                let epoch = run_compound(&rpc, signer.as_ref(), &only, send, priority_fee)?;
+                let epoch = run_compound(
+                    &rpc,
+                    signer.as_ref(),
+                    fee_payer.as_deref().unwrap_or(signer.as_ref()),
+                    &only,
+                    send,
+                    priority_fee,
+                )?;
                 if !watch {
                     return Ok(());
                 }
@@ -274,6 +313,7 @@ fn main() -> Result<()> {
             run_unstake(
                 &rpc,
                 signer.as_ref(),
+                fee_payer.as_deref().unwrap_or(signer.as_ref()),
                 &parse_pubkeys(&accounts)?,
                 send,
                 priority_fee,
@@ -297,6 +337,7 @@ fn main() -> Result<()> {
             run_withdraw(
                 &rpc,
                 signer.as_ref(),
+                fee_payer.as_deref().unwrap_or(signer.as_ref()),
                 &Pubkey::from_str(&account)?,
                 to,
                 WithdrawOpts {
@@ -537,6 +578,12 @@ fn execute(
         if let Some(hint) = stake_error_hint(&err.to_string(), &tx) {
             println!("    → {hint}");
         }
+        if err.to_string().contains("no record of a prior credit") {
+            println!(
+                "    → fee payer {} holds no SOL: fund it, or pass --fee-payer <SIGNER>",
+                payer.pubkey()
+            );
+        }
         for line in sim
             .value
             .logs
@@ -570,7 +617,7 @@ fn execute(
         .copied()
         .collect();
     let mut use_signers: Vec<&dyn Signer> = Vec::new();
-    for s in signers {
+    for s in signers.iter().chain(std::iter::once(&payer)) {
         if required.contains(&s.pubkey()) && !use_signers.iter().any(|u| u.pubkey() == s.pubkey()) {
             use_signers.push(*s);
         }
@@ -582,9 +629,11 @@ fn execute(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_harvest(
     rpc: &RpcClient,
     signer: &dyn Signer,
+    payer: &dyn Signer,
     staker: Option<&dyn Signer>,
     send: bool,
     withdraw_only: bool,
@@ -653,7 +702,7 @@ fn run_harvest(
         }
         if execute(
             rpc,
-            signer,
+            payer,
             &signers,
             p.instructions.clone(),
             priority_fee,
@@ -691,6 +740,7 @@ fn run_harvest(
 fn run_merge(
     rpc: &RpcClient,
     signer: &dyn Signer,
+    payer: &dyn Signer,
     staker: Option<&dyn Signer>,
     send: bool,
     priority_fee: u64,
@@ -733,7 +783,7 @@ fn run_merge(
         }
         if execute(
             rpc,
-            signer,
+            payer,
             &signers,
             m.instructions.clone(),
             priority_fee,
@@ -843,6 +893,7 @@ fn wait_for_next_epoch(
 fn run_compound(
     rpc: &RpcClient,
     signer: &dyn Signer,
+    payer: &dyn Signer,
     only: &[Pubkey],
     send: bool,
     priority_fee: u64,
@@ -904,7 +955,7 @@ fn run_compound(
                 if let Some(note) = &p.note {
                     println!("    {note}");
                 }
-                if execute(rpc, signer, &[signer], p.instructions, priority_fee, send)? {
+                if execute(rpc, payer, &[signer], p.instructions, priority_fee, send)? {
                     acted += 1;
                     restaked += p.restaked;
                     moved_back += p.moved_back;
@@ -938,6 +989,7 @@ fn run_compound(
 fn run_unstake(
     rpc: &RpcClient,
     signer: &dyn Signer,
+    payer: &dyn Signer,
     accounts: &[Pubkey],
     send: bool,
     priority_fee: u64,
@@ -960,7 +1012,7 @@ fn run_unstake(
             continue;
         }
         let ix = solana_stake_interface::instruction::deactivate_stake(pk, &a.staker);
-        if execute(rpc, signer, &[signer], vec![ix], priority_fee, send)? {
+        if execute(rpc, payer, &[signer], vec![ix], priority_fee, send)? {
             println!(
                 "    withdrawable from epoch {} at the earliest. Jito pays epoch {epoch}'s MEV during that epoch,",
                 epoch + 1
@@ -982,6 +1034,7 @@ struct WithdrawOpts {
 fn run_withdraw(
     rpc: &RpcClient,
     signer: &dyn Signer,
+    payer: &dyn Signer,
     account: &Pubkey,
     to: Option<Pubkey>,
     o: WithdrawOpts,
@@ -1039,7 +1092,7 @@ fn run_withdraw(
                 a.lamports,
                 None,
             );
-            if execute(rpc, signer, &[signer], vec![ix], o.priority_fee, o.send)? && !o.send {
+            if execute(rpc, payer, &[signer], vec![ix], o.priority_fee, o.send)? && !o.send {
                 println!("run again with --send to execute");
             }
             return Ok(());
